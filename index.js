@@ -3,8 +3,6 @@
 const path = require("path");
 const express = require("express");
 const cors = require("cors");
-const { crawl } = require("./crawler");
-const { crawlLight } = require("./lightCrawler");
 
 const app = express();
 const PORT = process.env.PORT || 9000;
@@ -15,15 +13,22 @@ const PORT = process.env.PORT || 9000;
 //   auto    - try browser, fall back to light if Chromium can't launch
 const CRAWLER_MODE = (process.env.CRAWLER_MODE || "auto").toLowerCase();
 
+// Crawlers are loaded lazily so a missing/incompletely-installed Puppeteer
+// (common on shared cPanel, where Chromium can't download) never crashes the
+// app at startup. The light engine has no such dependency.
 async function runCrawl(url, options) {
-  if (CRAWLER_MODE === "light") return crawlLight(url, options);
-  if (CRAWLER_MODE === "browser") return crawl(url, options);
-  // auto
+  if (CRAWLER_MODE === "light") {
+    return require("./lightCrawler").crawlLight(url, options);
+  }
+  if (CRAWLER_MODE === "browser") {
+    return require("./crawler").crawl(url, options);
+  }
+  // auto: try browser; fall back to light if Puppeteer is missing or can't launch.
   try {
-    return await crawl(url, options);
+    return await require("./crawler").crawl(url, options);
   } catch (err) {
     console.warn(`Browser engine unavailable (${err.message}); using light engine.`);
-    return crawlLight(url, options);
+    return require("./lightCrawler").crawlLight(url, options);
   }
 }
 
@@ -35,6 +40,10 @@ app.use(express.urlencoded({ extended: true }));
 // host/port with no hardcoded URLs.
 app.use("/assets", express.static(path.join(__dirname, "assets")));
 app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
+
+// Health check — proves the Node process is actually running (static files are
+// served by Apache, so a styled page alone doesn't confirm the app is up).
+app.get("/health", (req, res) => res.json({ ok: true, mode: CRAWLER_MODE }));
 
 app.post("/scrape", async (req, res) => {
   const target = (req.body.url || "").trim();
