@@ -1,5 +1,22 @@
 /** @format */
 
+// Node < 20 has no global `File`, which some dependencies reference directly
+// (causing "File is not defined"). Polyfill it from Blob (present since Node 18)
+// before anything else loads. Harmless on Node 20+ where File already exists.
+if (typeof globalThis.File === "undefined") {
+  const { Blob } = require("buffer");
+  globalThis.File = class File extends Blob {
+    constructor(bits, name, options = {}) {
+      super(bits, options);
+      this.name = String(name);
+      this.lastModified = options.lastModified ?? Date.now();
+    }
+    get [Symbol.toStringTag]() {
+      return "File";
+    }
+  };
+}
+
 const path = require("path");
 const express = require("express");
 const cors = require("cors");
