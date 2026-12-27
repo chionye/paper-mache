@@ -15,14 +15,21 @@ function showAlert(type, html) {
 }
 
 function triggerDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
+  const objectUrl = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = url;
+  a.href = objectUrl;
   a.download = filename;
+  a.style.display = "none";
   document.body.appendChild(a);
   a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Keep the element and object URL alive briefly; removing them immediately
+  // cancels the download in some browsers. The URL is also reused by the
+  // manual fallback link below, so revoke well after that.
+  setTimeout(() => {
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+  }, 1000);
+  return objectUrl;
 }
 
 async function scrape() {
@@ -61,12 +68,14 @@ async function scrape() {
     const match = dispo.match(/filename="?([^"]+)"?/);
     const filename = match ? match[1] : "emails.txt";
 
-    triggerDownload(blob, filename);
+    const objectUrl = triggerDownload(blob, filename);
 
     showAlert(
       count === "0" ? "warning" : "success",
       `Found <strong>${count}</strong> email(s) across <strong>${pages}</strong> page(s)
-       (${stoppedBy}${engine ? `, ${engine} engine` : ""}). Your file <code>${filename}</code> is downloading.`
+       (${stoppedBy}${engine ? `, ${engine} engine` : ""}).
+       <a href="${objectUrl}" download="${filename}">Download ${filename}</a>
+       (click here if it didn't start automatically).`
     );
   } catch (err) {
     showAlert("danger", `Could not reach the server. Is it running? (${err.message})`);
