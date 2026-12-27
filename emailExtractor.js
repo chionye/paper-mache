@@ -37,6 +37,18 @@ function deobfuscate(text) {
     .replace(/\s*[\[(]\s*dot\s*[\])]\s*/gi, ".");
 }
 
+// Reserved/placeholder/telemetry domains that show up (especially in JS
+// bundles) but are never real contact addresses.
+function isNoiseDomain(domain) {
+  if (/\.(test|example|invalid|localhost)$/i.test(domain)) return true; // RFC 2606
+  if (/^(example|test)\.(com|net|org)$/i.test(domain)) return true;
+  if (/^(domain|email|yourdomain|yourcompany|company|mail|name)\.(com|net|org)$/i.test(domain))
+    return true;
+  if (/(^|\.)sentry\.io$/i.test(domain)) return true; // Sentry DSNs look like key@o1.ingest.sentry.io
+  if (/(^|\.)wixpress\.com$/i.test(domain)) return true;
+  return false;
+}
+
 function isLikelyEmail(email) {
   if (ASSET_EXT.test(email)) return false;
   // Reject absurdly long local parts / obvious noise.
@@ -46,6 +58,7 @@ function isLikelyEmail(email) {
   // Domain must have at least one dot and a 2+ char TLD made of letters.
   const tld = domain.split(".").pop();
   if (!/^[a-zA-Z]{2,24}$/.test(tld)) return false;
+  if (isNoiseDomain(domain)) return false;
   return true;
 }
 

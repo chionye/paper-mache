@@ -16,6 +16,9 @@ const DEFAULTS = {
   timeBudget: 120000, // overall wall-clock budget (ms)
   concurrency: 5,
   maxBytes: 3 * 1024 * 1024, // skip pages larger than this
+  scanScripts: true, // also scan same-origin JS bundles for email literals
+  maxScripts: 15, // cap total bundles fetched per crawl
+  maxScriptBytes: 3 * 1024 * 1024,
 };
 
 const SKIP_EXT =
@@ -36,23 +39,47 @@ function normalize(url) {
   }
 }
 
-async function fetchPage(url, cfg) {
-  const res = await axios.get(url, {
-    timeout: cfg.pageTimeout,
-    maxContentLength: cfg.maxBytes,
-    maxRedirects: 5,
-    responseType: "text",
-    headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
-    // Resolve (don't throw) on 4xx so one bad page doesn't abort the crawl.
-    validateStatus: (s) => s >= 200 && s < 400,
-  });
-  const ctype = String(res.headers["content-type"] || "");
-  if (!ctype.includes("html")) return null; // only parse HTML
-  return typeof res.data === "string" ? res.data : String(res.data);
+// Fetch any text resource with a hard abort at pageTimeout, so a stuck
+// connection can never block a worker (axios's own timeout is a backup).
+async function fetchRaw(url, cfg, maxBytes) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), cfg.pageTimeout);
+  try {
+    const res = await axios.get(url, {
+      timeout: cfg.pageTimeout,
+      maxContentLength: maxBytes,
+      maxRedirects: 5,
+      responseType: "text",
+      signal: controller.signal,
+      headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
+      // Resolve (don't throw) on 4xx so one bad page doesn't abort the crawl.
+      validateStatus: (s) => s >= 200 && s < 400,
+    });
+    return {
+      ctype: String(res.headers["content-type"] || ""),
+      data: typeof res.data === "string" ? res.data : String(res.data),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function parse(html, pageUrl, origin, cfg) {
   const $ = cheerio.load(html);
+
+  // Same-origin script bundles — collected before we strip <script> tags.
+  const scripts = [];
+  $("script[src]").each((_, el) => {
+    const src = $(el).attr("src");
+    if (!src) return;
+    try {
+      const abs = normalize(new URL(src, pageUrl).toString());
+      if (abs) scripts.push(abs);
+    } catch {
+      /* ignore bad src */
+    }
+  });
+
   $("script, style, noscript, template").remove();
 
   const text = $("body").text() || "";
@@ -80,7 +107,7 @@ function parse(html, pageUrl, origin, cfg) {
     if (v) cfEmails.push(v);
   });
 
-  return { emails: extractEmails(text, mailtos, cfEmails), links };
+  return { emails: extractEmails(text, mailtos, cfEmails), links, scripts };
 }
 
 /**
@@ -95,6 +122,7 @@ async function crawlLight(startUrl, opts = {}) {
 
   const emails = new Set();
   const visited = new Set([start]);
+  const scannedScripts = new Set(); // JS bundles already fetched (deduped)
   const deadline = Date.now() + cfg.timeBudget;
   let pagesVisited = 0;
   let stoppedBy = "completed";
@@ -118,10 +146,27 @@ async function crawlLight(startUrl, opts = {}) {
         const url = frontier[cursor++];
         pagesVisited++;
         try {
-          const html = await fetchPage(url, cfg);
-          if (!html) continue;
-          const { emails: found, links } = parse(html, url, origin, cfg);
+          const page = await fetchRaw(url, cfg, cfg.maxBytes);
+          if (!page.ctype.includes("html")) continue; // only parse HTML pages
+          const { emails: found, links, scripts } = parse(page.data, url, origin, cfg);
           for (const e of found) emails.add(e);
+
+          // Scan same-origin JS bundles — SPAs (React/Vue/etc.) often render
+          // emails only via JavaScript, but leave the literals in the bundle.
+          if (cfg.scanScripts) {
+            for (const s of scripts) {
+              if (scannedScripts.size >= cfg.maxScripts || Date.now() >= deadline) break;
+              if (scannedScripts.has(s)) continue;
+              if (cfg.sameOriginOnly && new URL(s).origin !== origin) continue;
+              scannedScripts.add(s);
+              try {
+                const js = await fetchRaw(s, cfg, cfg.maxScriptBytes);
+                for (const e of extractEmails(js.data)) emails.add(e);
+              } catch (e) {
+                console.log(`Skipped script ${s}: ${e.message}`);
+              }
+            }
+          }
 
           if (depth < cfg.maxDepth) {
             for (const link of links) {
